@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.14 - atualização que não se desfaz sozinha
+
+- **Buscar atualizações**: em alguns PCs o instalador mostrava "Desfazendo as mudanças…" e o Vision fechava e não abria mais. O atualizador rodava o instalador com uma opção que respondia "Anular" sozinha quando o `Vision.exe` ainda estava em uso por um instante (um processo fechando, o antivírus examinando o arquivo novo), e aí a instalação era desfeita. Agora ele espera o `Vision.exe` ficar livre de verdade, um arquivo em uso mostra "Tentar novamente" em vez de desfazer tudo, a instalação grava `%TEMP%\vision-instalacao.log`, e se mesmo assim não der certo o Vision que estava abre de novo.
+
 ## 2.13 - tela em aparelhos que bloqueiam a captura (PAX A930)
 
 - **Maquininhas que bloqueiam a gravação e o print de tela** (como o PAX A930): o Vision controlava o aparelho, mas a tela ficava em "Aguardando o aparelho…" com "formato de screencap inesperado (w=1937339183 …)". Esses números eram o texto `/system/bin/…` que o aparelho manda no lugar da imagem. Agora o Vision reconhece a mensagem e passa a capturar a tela por conta própria, pelo mesmo canal do toque instantâneo (`app_process`, a técnica do scrcpy). O rodapé mostra "Captura alternativa · o aparelho bloqueia a gravação de tela".

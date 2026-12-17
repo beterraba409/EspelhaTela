@@ -332,7 +332,12 @@ class OutroProcesso(unittest.TestCase):
         espera, para, instala = script.index("Wait-Process -Id 10,20"), script.index("Stop-Process -Force"), script.index("Start-Process")
         self.assertTrue(espera < para < instala)  # nesta ordem
         self.assertIn("'C:/Program Files/O''Vision/Vision.exe'", script)  # aspas simples escapadas
-        self.assertIn("'/SILENT','/SUPPRESSMSGBOXES','/NORESTART'", script)
+        self.assertIn("'/SILENT','/NORESTART'", script)
+        self.assertNotIn("SUPPRESSMSGBOXES", script)  # com ele, arquivo em uso = "Anular" calado e tudo desfeito
+        self.assertIn("vision-instalacao.log", script)
+        self.assertIn("-Wait -PassThru", script)
+        self.assertLess(script.index("[IO.File]::Open"), script.index("Start-Process -FilePath 'C:/Temp"))  # espera o exe livre
+        self.assertIn("$r.ExitCode -ne 0", script)  # deu errado: abre o Vision de antes
 
 
 import apk as K  # noqa: E402

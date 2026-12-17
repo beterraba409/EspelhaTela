@@ -87,7 +87,7 @@ import janela_config  # noqa: E402  (ligar e desligar as ferramentas da barra la
 import janela_emuladores  # noqa: E402  (Androids virtuais dentro do Vision)
 import emulador_avd  # noqa: E402
 
-VERSAO = "2.13"
+VERSAO = "2.14"
 ATUALIZACAO = {  # onde o Vision busca versoes novas (Releases do GitHub)
     "repo": "beterraba409/EspelhaTela", "tag": "v", "arquivo": "Vision-Setup-", "token": False,
 }
@@ -4610,12 +4610,25 @@ def comando_de_instalacao(instalador, exe_app, pids, espera=20):
     def aspas(t):
         return "'" + str(t).replace("'", "''") + "'"
     ids = ",".join(str(int(x)) for x in pids if x)
+    exe = aspas(exe_app)
     script = "; ".join([
         "$ErrorActionPreference = 'SilentlyContinue'",
         "Wait-Process -Id %s -Timeout %d" % (ids, espera),
-        "Get-Process | Where-Object { $_.Path -eq %s } | Stop-Process -Force" % aspas(exe_app),
-        "Start-Sleep -Milliseconds 800",
-        "Start-Process -FilePath %s -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART'" % aspas(instalador),
+        "Get-Process | Where-Object { $_.Path -eq %s } | Stop-Process -Force" % exe,
+        # espera o Vision.exe ficar livre de verdade (um processo forcado demora a soltar o arquivo, o antivirus
+        # pode estar examinando): antes era uma pausa fixa e o instalador achava o arquivo em uso
+        "$fim = (Get-Date).AddSeconds(30)",
+        "while ((Get-Date) -lt $fim) { if (-not (Get-Process | Where-Object { $_.Path -eq %s })) { "
+        "try { $f = [IO.File]::Open(%s, 'Open', 'ReadWrite', 'None'); $f.Close(); break } catch { } }; "
+        "Start-Sleep -Milliseconds 400 }" % (exe, exe),
+        "$log = Join-Path $env:TEMP 'vision-instalacao.log'",
+        # sem /SUPPRESSMSGBOXES: com ele o instalador respondia "Anular" sozinho a um arquivo em uso e
+        # desfazia tudo ("Desfazendo as mudancas"); sem ele aparece "Tentar novamente"
+        "$r = Start-Process -FilePath %s -ArgumentList '/SILENT','/NORESTART',('/LOG=\"' + $log + '\"') -Wait -PassThru"
+        % aspas(instalador),
+        # a instalacao nao deu certo: abre o Vision que estava (antes ele fechava e nao abria mais)
+        "if ($r.ExitCode -ne 0 -and (Test-Path %s)) { Start-Process -FilePath 'explorer.exe' -ArgumentList ('\"' + %s + '\"') }"
+        % (exe, exe),
     ])
     return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", script]
 

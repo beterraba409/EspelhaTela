@@ -87,7 +87,7 @@ import janela_config  # noqa: E402  (ligar e desligar as ferramentas da barra la
 import janela_emuladores  # noqa: E402  (Androids virtuais dentro do Vision)
 import emulador_avd  # noqa: E402
 
-VERSAO = "2.12"
+VERSAO = "2.13"
 ATUALIZACAO = {  # onde o Vision busca versoes novas (Releases do GitHub)
     "repo": "beterraba409/EspelhaTela", "tag": "v", "arquivo": "Vision-Setup-", "token": False,
 }
@@ -507,6 +507,9 @@ class Captura(threading.Thread):
         self._sem_sobreposicao = set()  # aparelhos que nao aceitam duas gravacoes ao mesmo tempo
         self._codificadores_lidos = set()  # aparelhos cujo codificador de video ja foi registrado
         self.t_falha_video = 0.0
+        self.tela_java = set()  # aparelhos cujo screencap nao entrega imagem: tela pelo Java (espelhatela.Tela)
+        self.sem_video = set()  # aparelhos que nao deixam rodar o screenrecord: nao insiste no video
+        self._jar_no_aparelho = set()
         self.via = "quadros"
         self.nota = ""
         self.dev_size = None  # resolucao real do aparelho (para mapear cliques)
@@ -589,11 +592,7 @@ class Captura(threading.Thread):
     def _decodifica(self, dados):
         if self.gzip_ok:
             dados = zlib.decompress(dados, 16 + zlib.MAX_WBITS)
-        w, h, fmt = struct.unpack("<III", dados[:12])
-        corpo = len(dados) - 4 * w * h
-        if corpo not in (12, 16) or fmt != 1:
-            raise ValueError("formato de screencap inesperado (w=%d h=%d fmt=%d)" % (w, h, fmt))
-        return Image.frombuffer("RGBA", (w, h), dados[corpo:], "raw", "RGBA", 0, 1).convert("RGB")
+        return imagem_do_screencap(dados)
 
     def _passo_quadros(self):
         self.via = "quadros"
@@ -610,6 +609,12 @@ class Captura(threading.Thread):
                 img = self._decodifica(out)
             except zlib.error:
                 self.gzip_ok = False
+                return
+            except ScreencapBloqueado as e:
+                # o aparelho respondeu com texto no lugar da imagem (PAX A930: "/system/bin/sh: screencap: ..."):
+                # passa a capturar pelo Java (app_process), que esses aparelhos deixam rodar
+                self.tela_java.add(self.serial)
+                self.diag.evento("screencap nao entrega imagem neste aparelho (%s): passo a capturar pelo Java" % e)
                 return
             self.frame = img
             self.t_frame = time.time()
@@ -628,6 +633,52 @@ class Captura(threading.Thread):
         resto = self.intervalo_min - (time.time() - t0)
         if resto > 0:
             time.sleep(resto)
+
+    # ---- tela pelo Java (aparelho que bloqueia screencap e screenrecord, como o PAX A930)
+    JAR_REMOTO = "/data/local/tmp/espelha-input.jar"
+
+    def _ciclo_java(self):
+        """Quadros em JPEG vindos do espelhatela.Tela (SurfaceControl.screenshot no aparelho, so quando a tela muda)."""
+        serial = self.serial
+        self.via = "java"
+        if serial not in self._jar_no_aparelho:
+            rc, _, err = rodar([self.adb, "-s", serial, "push", caminho_recurso("espelha-input.jar"), self.JAR_REMOTO], timeout=30)
+            if rc != 0:
+                self.erro = "n\u00e3o consegui enviar o capturador ao aparelho: %s" % err.strip()[:100]
+                return time.sleep(3)
+            self._jar_no_aparelho.add(serial)
+        maxlado = 1280 if self.perfil == "nitido" else 960
+        cmd = [self.adb, "-s", serial, "exec-out", "CLASSPATH=%s app_process / espelhatela.Tela %d 70 100" % (self.JAR_REMOTO, maxlado)]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=SEM_JANELA, bufsize=0)
+        fila = queue.Queue()
+        threading.Thread(target=leitor_tela_java, args=(proc.stdout, fila), daemon=True).start()
+        self.diag.evento("tela pelo Java iniciada: %s" % serial)
+        try:
+            while not self.parar and self.ativo and self.serial == serial and (self.modo != "video" or not self.video_ok):
+                try:
+                    tipo, dado = fila.get(timeout=0.3)
+                except queue.Empty:
+                    if proc.poll() is not None and fila.empty():
+                        break
+                    continue
+                if tipo == "imagem":
+                    self.frame = dado
+                    self.t_frame = time.time()
+                    for destino in (self.gravacao, self.recentes):
+                        if destino is not None:
+                            destino.quadro(dado)
+                    self.erro = ""
+                    self.seq += 1
+                    continue
+                self.erro = ("captura pelo Java: %s" % dado)[:160]  # erro ou fim
+                self.diag.evento(self.erro)
+                time.sleep(3)
+                break
+        finally:
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---- modo video
     LIMITE_GRAVACAO = 180  # s: o screenrecord do Android grava no maximo isso de uma vez
@@ -753,6 +804,8 @@ class Captura(threading.Thread):
                     dados = proc.stdout.read(65536)
                     if not dados:
                         break
+                    if not f["frames"] and not f.get("texto") and texto_do_aparelho(dados):
+                        f["texto"] = texto_do_aparelho(dados)  # o aparelho respondeu com mensagem, nao com video
                     with trava:
                         if estado["liberou"] and not diagnostico_video.comeca_com_inicio_de_quadro(dados):
                             # liberou no meio de um quadro: o que foi mostrado saiu incompleto (o borrao). Volta a
@@ -923,8 +976,11 @@ class Captura(threading.Thread):
             self.diag.evento("gravacao terminou (reinicio com pausa curta)")
             return "ok"
         detalhe = atual["stderr"].decode("utf-8", "replace").strip().splitlines()
-        self.erro_video = (detalhe[-1] if detalhe else atual["erro"] or "sem imagem")[:120]
+        self.erro_video = (atual.get("texto") or (detalhe[-1] if detalhe else atual["erro"]) or "sem imagem")[:120]
         self.diag.evento("gravacao falhou: %s" % self.erro_video)
+        if programa_bloqueado(self.erro_video):  # PAX A930: o screenrecord nao existe ou nao pode rodar
+            self.sem_video.add(serial)
+            self.diag.evento("o aparelho nao deixa gravar a tela (screenrecord): fico com a captura de quadros")
         return "falhou"
 
     def _ciclo_video(self):
@@ -953,7 +1009,7 @@ class Captura(threading.Thread):
 
     def _hora_de_tentar_video(self):
         return (self.modo == "video" and not self.video_ok and av is not None and self.falhas_video > 0
-                and time.time() - self.t_falha_video >= self.espera_video())
+                and self.serial not in self.sem_video and time.time() - self.t_falha_video >= self.espera_video())
 
     # ---- laco principal
     def _lista_loop(self):
@@ -996,6 +1052,8 @@ class Captura(threading.Thread):
                     self.video_ok, self.nota = True, ""
                 if self.modo == "video" and self.video_ok:
                     self._ciclo_video()
+                elif self.serial in self.tela_java:
+                    self._ciclo_java()
                 else:
                     self._passo_quadros()
             except Exception as e:  # noqa: BLE001
@@ -2537,6 +2595,79 @@ def grupos_de_apks(caminhos):
 PASTA_CAPTURAS_PADRAO = os.path.join(os.path.expanduser("~"), "Pictures", "Vision")
 
 
+def texto_do_aparelho(dados):
+    """Mensagem de texto no lugar de dados binarios (video ou imagem)? Devolve a mensagem resumida ou ""."""
+    if not dados or dados[:3] == b"\x00\x00\x01" or dados[:4] == b"\x00\x00\x00\x01":
+        return ""
+    texto = dados[:300].decode("utf-8", "replace")
+    amostra = texto[:60]
+    if sum(1 for c in amostra if c.isprintable() or c in "\r\n\t") < len(amostra) - 2:
+        return ""
+    return " ".join(texto.split())[:160]
+
+
+def programa_bloqueado(texto):
+    """O shell do aparelho disse que o programa nao existe ou nao pode rodar?"""
+    t = (texto or "").lower()
+    return any(x in t for x in ("not found", "inaccessible", "permission denied", "can't execute", "cannot execute",
+                                "no such file"))
+
+
+class ScreencapBloqueado(ValueError):
+    """O screencap respondeu com texto (mensagem do aparelho) no lugar da imagem."""
+
+
+def imagem_do_screencap(dados):
+    """PIL.Image RGB do screencap bruto (cabecalho largura/altura/formato + RGBA). Texto antes da imagem (aviso do
+    sistema) e ignorado; so texto, sem imagem, levanta ScreencapBloqueado com a mensagem do aparelho."""
+    inicios = [0] + [i + 1 for i in range(min(len(dados), 4096)) if dados[i:i + 1] == b"\n"]
+    for ini in inicios:
+        if len(dados) - ini < 16:
+            break
+        w, h, fmt = struct.unpack("<III", dados[ini:ini + 12])
+        if fmt != 1 or not (0 < w < 20000 and 0 < h < 20000):
+            continue
+        sobra = len(dados) - ini - 4 * w * h
+        cabs = [c for c in (16, 12) if sobra == c] or [c for c in (16, 12) if sobra > c]  # exato primeiro (texto depois)
+        if cabs:
+            cab = cabs[0]
+            return Image.frombuffer("RGBA", (w, h), dados[ini + cab:ini + cab + 4 * w * h], "raw", "RGBA", 0, 1).convert("RGB")
+    texto = dados[:300].decode("utf-8", "replace")
+    if dados[:1] and sum(1 for c in texto[:60] if c.isprintable() or c in "\r\n\t") > 50:
+        raise ScreencapBloqueado(" ".join(texto.split())[:160])
+    w, h, fmt = struct.unpack("<III", dados[:12]) if len(dados) >= 12 else (0, 0, 0)
+    raise ValueError("formato de screencap inesperado (w=%d h=%d fmt=%d)" % (w, h, fmt))
+
+
+def leitor_tela_java(saida, fila):
+    """Le os registros do espelhatela.Tela ("VJPG"/"VERR" + tamanho + dados) e poe na fila ("imagem", PIL) ou
+    ("erro", texto). Saida que nao comeca assim e texto do aparelho (o app_process nem rodou)."""
+    try:
+        while True:
+            tipo = saida.read(4)
+            if len(tipo) < 4:
+                fila.put(("fim", "o capturador terminou" + (": " + tipo.decode("utf-8", "replace") if tipo else "")))
+                return
+            if tipo not in (b"VJPG", b"VERR"):
+                resto = tipo + saida.read(296)
+                fila.put(("erro", " ".join(resto.decode("utf-8", "replace").split())[:160]))
+                return
+            cab = saida.read(4)
+            n = struct.unpack(">I", cab)[0] if len(cab) == 4 else 0
+            dados = b""
+            while len(dados) < n:
+                bloco = saida.read(n - len(dados))
+                if not bloco:
+                    break
+                dados += bloco
+            if tipo == b"VERR":
+                fila.put(("erro", dados.decode("utf-8", "replace")))
+                return
+            fila.put(("imagem", Image.open(io.BytesIO(dados)).convert("RGB")))
+    except Exception as e:  # noqa: BLE001
+        fila.put(("erro", str(e)[:120]))
+
+
 LIMITE_TELA_MUDOU = 2.0  # % de pontos da miniatura que mudaram: acima disso a tela nao e mais a do espelho
 
 
@@ -3644,15 +3775,22 @@ class App:
         c.temp = tempfile.mkdtemp(prefix="vision-bug-")
         c.logcat = None
 
+        reserva = self.cap.frame  # a tela do espelho agora: vale se o aparelho nao deixar tirar print
+
         def trabalho():
             adb = self.cap.adb
             try:
                 rc, out, _ = rodar([adb, "-s", serial, "exec-out", "screencap -p"], timeout=20, binario=True)
-                if rc == 0 and out[:4] == b"\x89PNG":
-                    c.print_png = out
-                else:
-                    c.erros.append("sem print")
+                ini = out.find(b"\x89PNG") if rc == 0 else -1  # texto do aparelho antes do PNG: ignora
+                if ini >= 0:
+                    c.print_png = out[ini:]
             except Exception:  # noqa: BLE001
+                pass
+            if c.print_png is None and reserva is not None:
+                buf = io.BytesIO()
+                reserva.save(buf, "PNG")
+                c.print_png = buf.getvalue()  # o aparelho bloqueia o print (PAX A930): vai a imagem do espelho
+            elif c.print_png is None:
                 c.erros.append("sem print")
             try:
                 _, out, _ = rodar([adb, "-s", serial, "shell", janela_bug.COMANDO_APARELHO], timeout=15)
@@ -4438,8 +4576,10 @@ class App:
                 estado = "Ao vivo"
             else:
                 estado = "Imagem parada h\u00e1 %d s" % idade
-            via = "V\u00eddeo" if cap.via == "video" else "Quadros (%d ms)" % cap.ms
-            if cap.nota and cap.via != "video":
+            via = {"video": "V\u00eddeo", "java": "Captura alternativa"}.get(cap.via, "Quadros (%d ms)" % cap.ms)
+            if cap.serial in cap.sem_video:
+                via += " \u00b7 o aparelho bloqueia a grava\u00e7\u00e3o de tela"
+            elif cap.nota and cap.via != "video":
                 via += " \u00b7 v\u00eddeo indispon\u00edvel, tentando de novo"
             instantaneo = self.inj.ok(cap.serial)
             g = cap.gravacao

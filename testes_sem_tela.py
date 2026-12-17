@@ -1045,6 +1045,61 @@ class QuadroCompartilhado(unittest.TestCase):
             self.assertGreater(g.gravados, 1)
 
 
+class AparelhoQueBloqueiaCaptura(unittest.TestCase):
+    """Vision 2.13: PAX A930 responde ao screencap/screenrecord com texto ('/system/bin/sh: ...'): tela pelo Java."""
+
+    def _bruto(self, w, h, cab=12, cor=(10, 200, 30, 255)):
+        import struct
+        return struct.pack("<III", w, h, 1) + (b"\x00" * (cab - 12)) + bytes(cor) * (w * h)
+
+    def test_screencap_normal_com_cabecalho_de_12_e_16(self):
+        import espelha_tela as E
+        for cab in (12, 16):
+            img = E.imagem_do_screencap(self._bruto(4, 3, cab))
+            self.assertEqual((img.size, img.getpixel((0, 0))), ((4, 3), (10, 200, 30)))
+
+    def test_aviso_antes_da_imagem_e_ignorado(self):
+        import espelha_tela as E
+        img = E.imagem_do_screencap(b"WARNING: linker: /system/bin/screencap: unused DT entry\n" + self._bruto(5, 2))
+        self.assertEqual((img.size, img.getpixel((4, 1))), ((5, 2), (10, 200, 30)))
+        img = E.imagem_do_screencap(self._bruto(5, 2) + b"aviso depois\n")  # texto depois: corta no tamanho certo
+        self.assertEqual(img.size, (5, 2))
+
+    def test_so_texto_e_bloqueio_com_a_mensagem(self):
+        import espelha_tela as E
+        with self.assertRaises(E.ScreencapBloqueado) as c:
+            E.imagem_do_screencap(b"/system/bin/sh: screencap: inaccessible or not found\n")
+        self.assertIn("screencap: inaccessible", str(c.exception))
+        with self.assertRaises(ValueError):
+            E.imagem_do_screencap(bytes(range(256)) * 3)  # lixo binario continua erro de formato
+
+    def test_mensagem_do_aparelho_no_lugar_do_video(self):
+        import espelha_tela as E
+        self.assertEqual(E.texto_do_aparelho(b"/system/bin/sh: screenrecord: not found\n"), "/system/bin/sh: screenrecord: not found")
+        self.assertEqual(E.texto_do_aparelho(b"\x00\x00\x00\x01gd\x00\x1f"), "")
+        self.assertTrue(E.programa_bloqueado("/system/bin/sh: screenrecord: inaccessible or not found"))
+        self.assertTrue(E.programa_bloqueado("/system/bin/sh: /system/bin/screencap: can't execute: Permission denied"))
+        self.assertFalse(E.programa_bloqueado("Invalid data found when processing input"))
+
+    def test_leitor_da_tela_pelo_java(self):
+        import io
+        import queue
+        import struct
+        from PIL import Image
+        import espelha_tela as E
+        jpeg = io.BytesIO()
+        Image.new("RGB", (30, 60), (200, 10, 10)).save(jpeg, "JPEG")
+        j = jpeg.getvalue()
+        fila = queue.Queue()
+        E.leitor_tela_java(io.BytesIO(b"VJPG" + struct.pack(">I", len(j)) + j + b"VERR" + struct.pack(">I", 4) + b"ruim"), fila)
+        tipo, img = fila.get_nowait()
+        self.assertEqual((tipo, img.size), ("imagem", (30, 60)))
+        self.assertEqual(fila.get_nowait(), ("erro", "ruim"))
+        fila = queue.Queue()
+        E.leitor_tela_java(io.BytesIO(b"/system/bin/sh: app_process: not found\n"), fila)
+        self.assertEqual(fila.get_nowait(), ("erro", "/system/bin/sh: app_process: not found"))
+
+
 class VigiaDoVideo(unittest.TestCase):
     """Vision 2.12: o video parado com a tela do aparelho mudando (gravacao que parou de entregar) e reaberto."""
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.13 - tela em aparelhos que bloqueiam a captura (PAX A930)
+
+- **Maquininhas que bloqueiam a gravação e o print de tela** (como o PAX A930): o Vision controlava o aparelho, mas a tela ficava em "Aguardando o aparelho…" com "formato de screencap inesperado (w=1937339183 …)". Esses números eram o texto `/system/bin/…` que o aparelho manda no lugar da imagem. Agora o Vision reconhece a mensagem e passa a capturar a tela por conta própria, pelo mesmo canal do toque instantâneo (`app_process`, a técnica do scrcpy). O rodapé mostra "Captura alternativa · o aparelho bloqueia a gravação de tela".
+- Quando o aparelho não deixa rodar o `screenrecord`, o Vision mostra a mensagem dele no registro e para de tentar o vídeo de novo e de novo.
+- Avisos de sistema antes da imagem do `screencap` são ignorados, e o print do Reportar bug usa a imagem do espelho quando o aparelho não deixa tirar print.
+
 ## 2.12 - vídeo que não fica parado e copiar que funciona em todo PC
 
 - **Imagem parada com a tela do aparelho mudando**: quando o vídeo fica 5 s sem quadro novo, o Vision tira uma foto leve da tela do aparelho e compara com o espelho. Se a tela mudou e o vídeo não acompanhou (a gravação de tela parou de entregar), ele reabre a gravação na hora e anota no registro. Tela parada de verdade não aciona nada.
